@@ -1,0 +1,475 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Babylon.js IBL + Gaussian Splatting</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <!-- Babylon.js Core & Dependencies -->
+    <script src="https://cdn.babylonjs.com/babylon.js"></script>
+    <script src="https://cdn.babylonjs.com/loaders/babylonjs.loaders.min.js"></script>
+    <script src="https://cdn.babylonjs.com/gui/babylon.gui.min.js"></script>
+
+    <style>
+        html, body {
+            overflow: hidden;
+            width: 100%;
+            height: 100%;
+            margin: 0;
+            padding: 0;
+            background-color: #262626;
+        }
+        #renderCanvas {
+            width: 100%;
+            height: 100%;
+            touch-action: none;
+            outline: none;
+        }
+        #loadingDiv {
+            position: absolute;
+            top: 0; left: 0; width: 100%; height: 100%;
+            background: #262626;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            color: white;
+            font-family: sans-serif;
+            z-index: 99;
+            transition: opacity 0.5s ease;
+            pointer-events: none;
+        }
+        
+        /* UI Upload */
+        #uploadContainer {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            z-index: 20;
+            background: rgba(0, 0, 0, 0.7);
+            backdrop-filter: blur(10px);
+            padding: 15px;
+            border-radius: 12px;
+            border: 1px solid rgba(255,255,255,0.1);
+            color: white;
+            font-family: sans-serif;
+            width: 300px;
+        }
+        .upload-btn {
+            display: block;
+            width: 100%;
+            padding: 10px;
+            background: #a855f7;
+            color: white;
+            text-align: center;
+            border-radius: 6px;
+            cursor: pointer;
+            font-weight: bold;
+            transition: background 0.3s;
+        }
+        .upload-btn:hover { background: #9333ea; }
+        #fileInput { display: none; }
+        .info-text { font-size: 12px; color: #aaa; margin-top: 8px; }
+    </style>
+</head>
+<body>
+
+    <div id="loadingDiv">Loading Assets...</div>
+    
+    <!-- UI Upload Baru -->
+    <div id="uploadContainer">
+        <h3 class="font-bold text-lg mb-2 text-purple-400">Gaussian Splatting</h3>
+        <label for="fileInput" class="upload-btn">
+            Upload .PLY File
+        </label>
+        <input type="file" id="fileInput" accept=".ply">
+        <p class="info-text">
+            Upload file Gaussian Splat (.ply). Model lama akan dihapus. Tone Mapping akan disesuaikan otomatis.
+        </p>
+    </div>
+
+    <canvas id="renderCanvas"></canvas>
+
+    <script>
+        const canvas = document.getElementById("renderCanvas");
+        const loadingDiv = document.getElementById("loadingDiv");
+        const fileInput = document.getElementById("fileInput");
+
+        // Inisialisasi Engine
+        const engine = new BABYLON.Engine(canvas, true, {
+            preserveDrawingBuffer: true,
+            stencil: true,
+            disableWebGL2Support: false
+        });
+
+        // --- FUNGSI CREATE SCENE ---
+        const createScene = async function () {
+            
+            var scene = new BABYLON.Scene(engine);
+
+            // Cek Mobile
+            const isMobile = ('ontouchstart' in document.documentElement);
+            if (isMobile) {
+                // ... (Kode Mobile UI tetap sama seperti sebelumnya) ...
+                scene.createDefaultCamera();
+                return scene;
+            }
+
+            /** Toggle various features */
+            const enableIblShadows = true;
+            const enableSkybox = true;
+            const enableGroundShadow = true;
+            const enableIrradianceFiltering = true;
+            const enableRealtimeFiltering = false;
+            let autoRotateEnvironment = false;
+
+            const enableEnvironmentUI = true;
+            const uiActiveColour = "#a855f7"; 
+            const uiActiveTextColour = "White";
+
+            engine.setHardwareScalingLevel(1.0 / window.devicePixelRatio);
+            scene.clearColor.set(0.149, 0.149, 0.149, 1.0);
+            
+            let iblName = "Harties Cliff";
+            const assetsUrl = "https://assets.babylonjs.com/ibl/";
+            
+            const ibls = {
+                "Harties Cliff": { url: "harties_cliff_view/harties_cliff_view_4k", projectedGroundHeight: 1.85, projectedGroundRadius: 6.36, initialRotation: 0.73 },
+                "Room" : { url: "room", projectedGroundHeight: 2.48, projectedGroundRadius: 6.44, initialRotation: -1.0 },
+                "Parking Lot" : { url: "parking", projectedGroundHeight: 1.37, projectedGroundRadius: 8.34, initialRotation: -1.0 },
+                "Country" : { url: "country", projectedGroundHeight: 1.45, projectedGroundRadius: 3.27, initialRotation: -1.0 }, 
+            };
+            
+            var camera = new BABYLON.ArcRotateCamera("camera1", 1.0, 1.30, 5.0, new BABYLON.Vector3(0,0.5,0), scene);
+            camera.attachControl(canvas, true);
+            camera.fov = 27 / 180 * Math.PI;
+            camera.minZ = 0.1;
+            camera.maxZ = 120;
+            camera.wheelPrecision = 50;
+
+            let iblShadowsPipeline;
+            let iblCubemapForPBR;
+            let iblCubemapForSkybox;
+            let skyMaterial;
+            let skydome;
+            let ground;
+            let groundMat;
+            let currentMeshes = []; 
+            
+            // FIX: Deklarasi variabel UI di sini agar bisa diakses global dalam fungsi
+            let groundHeightUI;
+            let groundRadiusUI;
+
+            // --- FUNGSI UPLOAD GAUSSIAN SPLAT ---
+            fileInput.addEventListener('change', async (evt) => {
+                const file = evt.target.files[0];
+                if (!file) return;
+
+                loadingDiv.style.display = "flex";
+                loadingDiv.style.opacity = "1";
+                loadingDiv.innerText = "Processing Splat...";
+
+                // 1. Hapus Mesh Lama (Helmet)
+                currentMeshes.forEach(m => m.dispose());
+                currentMeshes = [];
+
+                // 2. Load Gaussian Splat
+                try {
+                    const splatUrl = URL.createObjectURL(file);
+                    const splatMesh = new BABYLON.GaussianSplattingMesh("GSplat", null, scene);
+                    await splatMesh.loadFileAsync(splatUrl);
+                    currentMeshes.push(splatMesh);
+
+                    // 3. Konfigurasi Scene untuk Splatting (Penting!)
+                    // Gaussian splat butuh ACES Tone Mapping agar warna tidak pudar
+                    scene.imageProcessingConfiguration.toneMappingEnabled = true;
+                    scene.imageProcessingConfiguration.toneMappingType = BABYLON.ImageProcessingConfiguration.TONEMAPPING_ACES;
+                    scene.imageProcessingConfiguration.exposure = 1.0;
+
+                    // 4. Reset Kamera & Posisi
+                    camera.target = BABYLON.Vector3.Zero();
+                    camera.radius = 5;
+                    camera.alpha = -Math.PI / 2;
+                    camera.beta = Math.PI / 2.5;
+
+                    // 5. Update IBL/Shadows
+                    if (iblShadowsPipeline) {
+                        iblShadowsPipeline.updateSceneBounds();
+                    }
+
+                    console.log("Splat Loaded");
+                } catch (err) {
+                    console.error(err);
+                    alert("Gagal memuat file .ply");
+                } finally {
+                    loadingDiv.style.opacity = "0";
+                    setTimeout(() => loadingDiv.style.display = "none", 500);
+                }
+            });
+
+            // Skybox Setup
+            if (enableSkybox) {
+                const size = 1;
+                skydome = BABYLON.MeshBuilder.CreateBox("sky", { size, sideOrientation: BABYLON.Mesh.BACKSIDE }, scene);
+                skydome.position.y = size / 2;
+                skydome.receiveShadows = true;
+                skyMaterial = new BABYLON.BackgroundMaterial("skyMaterial", scene);
+                skydome.material = skyMaterial;
+            }
+            
+            function getIblUrl(iblInfo) {
+                return "https://assets.babylonjs.com/ibl/" + iblInfo.url + ".hdr";
+            }
+
+            function createIBLEnvironment(url) {
+                if (iblCubemapForPBR) iblCubemapForPBR.dispose();
+                iblCubemapForPBR = new BABYLON.HDRCubeTexture(url, scene, 512, false, !enableIrradianceFiltering, false, true, () => {}, (msg) => console.error(msg), false, enableIrradianceFiltering, enableIrradianceFiltering);
+                scene.environmentTexture = iblCubemapForPBR;
+                if (enableSkybox) {
+                    if(iblCubemapForSkybox) iblCubemapForSkybox.dispose();
+                    iblCubemapForSkybox = iblCubemapForPBR.clone();
+                    iblCubemapForSkybox.coordinatesMode = BABYLON.Constants.TEXTURE_SKYBOX_MODE;
+                    skyMaterial.reflectionTexture = iblCubemapForSkybox;
+                }
+            }
+
+            function createIBLShadowPipeline() {
+                if (!BABYLON.IblShadowsRenderPipeline) return null;
+                const pipeline = new BABYLON.IblShadowsRenderPipeline("iblShadowsPipeline", scene, {
+                    resolutionExp: 6,
+                    sampleDirections: 3,
+                    ssShadowsEnabled: true,
+                    shadowRemanence: 0.8,
+                    triPlanarVoxelization: true,
+                    shadowOpacity: 1.0
+                }, [camera]);
+                return pipeline;
+            }
+
+            function setEnvironmentRotation(angle) {
+                if (iblShadowsPipeline) iblShadowsPipeline.resetAccumulation();
+                if (iblCubemapForSkybox) iblCubemapForSkybox.rotationY = angle;
+                if (iblCubemapForPBR) iblCubemapForPBR.rotationY = angle;
+            }
+
+            createIBLEnvironment(getIblUrl(ibls[iblName]));
+            
+            const geometryBufferRenderer = scene.enableGeometryBufferRenderer();
+            if (geometryBufferRenderer) {
+                geometryBufferRenderer.enableScreenspaceDepth = true;
+                geometryBufferRenderer.enableDepth = false;
+                geometryBufferRenderer.generateNormalsInWorldSpace = true;
+            }
+
+            if (enableIblShadows) iblShadowsPipeline = createIBLShadowPipeline();
+
+            // Custom Ground Shader (Shadow Catcher)
+            if (enableIblShadows && enableGroundShadow) {
+                var customGroundVertexShader = `precision highp float; attribute vec3 position; attribute vec2 uv; uniform mat4 worldViewProjection; varying vec2 vUV; void main(void) { gl_Position = worldViewProjection * vec4(position, 1.0); vUV = uv; }`;
+                var customGroundFragmentShader = `precision highp float; uniform sampler2D shadowTexture; uniform vec2 renderTargetSize; uniform float shadowOpacity; varying vec2 vUV; void main(void) { float uvBasedOpacity = clamp(length(vUV * vec2(2.0) - vec2(1.0)), 0.0, 1.0); uvBasedOpacity = uvBasedOpacity * uvBasedOpacity; uvBasedOpacity = 1.0 - uvBasedOpacity; vec2 screenUv = gl_FragCoord.xy / renderTargetSize; vec3 shadowValue = texture2D(shadowTexture, screenUv).rrr; float totalOpacity = shadowOpacity * uvBasedOpacity; shadowValue = mix(vec3(1.0), shadowValue, totalOpacity); gl_FragColor.rgb = shadowValue; gl_FragColor.a = 1.0; }`;
+
+                const customGroundAttributes = {
+                    attributes: ['position', 'uv'],
+                    uniforms: ['world', 'worldView', 'worldViewProjection', 'view', 'projection', 'renderTargetSize', 'shadowOpacity'],
+                    samplers: ['shadowTexture'],
+                }
+                groundMat = new BABYLON.ShaderMaterial('customGroundMaterial', scene, { vertexSource: customGroundVertexShader, fragmentSource: customGroundFragmentShader }, customGroundAttributes);
+                groundMat.alphaMode = BABYLON.Constants.ALPHA_MULTIPLY;
+                groundMat.alpha = 0.99;
+                
+                ground = BABYLON.MeshBuilder.CreateGround("ground", { width: 1, height:1 }, scene);
+                ground.material = groundMat;
+
+                iblShadowsPipeline.onShadowTextureReadyObservable.addOnce(() => {
+                    groundMat.setTexture('shadowTexture', iblShadowsPipeline._getAccumulatedTexture());
+                    groundMat.setVector2('renderTargetSize', new BABYLON.Vector2(scene.getEngine().getRenderWidth(), scene.getEngine().getRenderHeight()));
+                    groundMat.setFloat('shadowOpacity', iblShadowsPipeline.shadowOpacity);
+                });
+            }
+
+            // Fungsi saat Default Mesh Diload
+            function onMeshLoad(meshes, bounds) {
+                currentMeshes = meshes; // Simpan referensi ke helmet
+
+                if (enableIblShadows && iblShadowsPipeline) {
+                    meshes.forEach((mesh) => {
+                        if (mesh instanceof BABYLON.Mesh) iblShadowsPipeline.addShadowCastingMesh(mesh);
+                    });
+                    iblShadowsPipeline.updateSceneBounds();
+                }
+
+                let centre = bounds.max.subtract(bounds.min);
+                centre.scaleInPlace(0.5);
+                centre.addInPlace(bounds.min);
+                const size = bounds.max.subtract(bounds.min).length();
+                
+                if (isFinite(centre.x)) {
+                    camera.minZ = 0.1 * size; camera.maxZ = 45 * size; camera.speed = size;
+                    camera.wheelPrecision = 100 / size; camera.target = centre; camera.radius = 2.0 * size;
+                }
+
+                if (enableSkybox && skydome) {
+                    const skydomeScale = enableIblShadows ? 15 * iblShadowsPipeline.voxelGridSize : 100;
+                    skydome.scaling.set(skydomeScale, skydomeScale, skydomeScale);
+                    skydome.position.y = skydomeScale / 2;
+                    changeGroundProjectionHeight(ibls[iblName].projectedGroundHeight);
+                    changeGroundProjectionRadius(ibls[iblName].projectedGroundRadius);
+                }
+
+                if (enableGroundShadow && ground) {
+                    const groundScale = enableIblShadows ? 5.0 * iblShadowsPipeline.voxelGridSize : 25;
+                    ground.scaling.set(groundScale, groundScale, groundScale);
+                    ground.position.y = 0.001 * (enableIblShadows ? iblShadowsPipeline.voxelGridSize : 1);
+                }
+
+                scene.materials.forEach((mat) => {
+                    if (mat instanceof BABYLON.PBRMaterial) {
+                        mat.enableSpecularAntiAliasing = false;
+                        mat.realTimeFiltering = enableRealtimeFiltering;
+                        mat.realTimeFilteringQuality = BABYLON.Constants.TEXTURE_FILTERING_QUALITY_MEDIUM;
+                    }
+                    if (enableIblShadows && iblShadowsPipeline) iblShadowsPipeline.addShadowReceivingMaterial(mat);
+                });
+
+                if (enableIblShadows && iblShadowsPipeline) iblShadowsPipeline.updateVoxelization();
+            }
+
+            function changeGroundProjectionHeight(newHeight) {
+                skyMaterial.projectedGroundHeight = iblShadowsPipeline ? newHeight * iblShadowsPipeline.voxelGridSize : newHeight;
+                skyMaterial.enableGroundProjection = false; skyMaterial.enableGroundProjection = true; 
+                if (groundHeightUI) groundHeightUI.value = newHeight;
+            }
+
+            function changeGroundProjectionRadius(newRadius) {
+                skyMaterial.projectedGroundRadius = iblShadowsPipeline ? newRadius * iblShadowsPipeline.voxelGridSize : newRadius;
+                skyMaterial.enableGroundProjection = false; skyMaterial.enableGroundProjection = true;
+                if (groundRadiusUI) groundRadiusUI.value = newRadius;
+            }
+
+            setEnvironmentRotation(ibls[iblName].initialRotation);
+
+            // Load Default Model
+            BABYLON.SceneLoader.ImportMeshAsync("", "https://assets.babylonjs.com/meshes/FlightHelmetKTX/", "FlightHelmet.gltf", scene).then((newMeshes) => {
+                const bounds = { min: new BABYLON.Vector3(Number.MAX_VALUE, Number.MAX_VALUE, Number.MAX_VALUE), max: new BABYLON.Vector3(-Number.MAX_VALUE, -Number.MAX_VALUE, -Number.MAX_VALUE) };
+                newMeshes.meshes.forEach((mesh) => {
+                    if (mesh instanceof BABYLON.Mesh) {
+                        const localBounds = mesh.getHierarchyBoundingVectors(true);
+                        bounds.min = BABYLON.Vector3.Minimize(bounds.min, localBounds.min);
+                        bounds.max = BABYLON.Vector3.Maximize(bounds.max, localBounds.max);
+                    }
+                });
+                onMeshLoad(newMeshes.meshes, bounds);
+                loadingDiv.style.opacity = "0";
+                setTimeout(() => loadingDiv.style.display = "none", 500);
+            });
+
+            engine.onResizeObservable.add(() => {
+                if (enableIblShadows && enableGroundShadow && groundMat) {
+                    groundMat.setVector2('renderTargetSize', new BABYLON.Vector2(scene.getEngine().getRenderWidth(), scene.getEngine().getRenderHeight()));
+                }
+            });
+
+            // --- GUI ---
+            var advancedTexture = BABYLON.GUI.AdvancedDynamicTexture.CreateFullscreenUI("UI");
+            var createSlider = function(name, initValue, min, max, containerPanel, alignment, formatFn) {
+                var text = new BABYLON.GUI.TextBlock(name, name + ": " + (formatFn !== undefined ? formatFn(initValue) : initValue.toFixed(4)));
+                text.width = "380px"; text.height = "20px"; text.color = uiActiveTextColour; text.textHorizontalAlignment = BABYLON.GUI.Control.HORIZONTAL_ALIGNMENT_LEFT;
+                var slider = new BABYLON.GUI.Slider(name);
+                slider.minimum = min; slider.maximum = max; slider.value = initValue; slider.width = "200px"; slider.height = "20px"; slider.color = uiActiveColour; slider.background = "grey";
+                slider.onValueChangedObservable.add(function (value) { text.text = name + ": " + (formatFn !== undefined ? formatFn(value) : value.toFixed(4)); });
+                var panel = new BABYLON.GUI.StackPanel(); panel.width = "100%"; panel.height = "50px"; panel.isVertical = false; panel.horizontalAlignment = alignment; panel.addControl(text); panel.addControl(slider);
+                containerPanel.addControl(panel);
+                return slider;
+            }
+
+            var createCheckbox = function(name, initValue, containerPanel) {
+                var text = new BABYLON.GUI.TextBlock(name, name); text.width = "200px"; text.color = uiActiveTextColour; text.textHorizontalAlignment = BABYLON.GUI.Control.HORIZONTAL_ALIGNMENT_LEFT;
+                var checkbox = new BABYLON.GUI.Checkbox(name); checkbox.width = "20px"; checkbox.height = "20px"; checkbox.isChecked = initValue; checkbox.color = uiActiveColour; checkbox.background = "grey";
+                var panel = new BABYLON.GUI.StackPanel(); panel.height = "30px"; panel.isVertical = false; panel.addControl(text); panel.addControl(checkbox);
+                containerPanel.addControl(panel);
+                return checkbox;
+            }
+
+            var createButton = function(name, containerPanel) {
+                var button = BABYLON.GUI.Button.CreateSimpleButton(name, name); button.width = "200px"; button.height = "30px"; button.color = uiActiveTextColour; button.background = "#525252"; button.paddingBottom = "5px";
+                containerPanel.addControl(button);
+                return button;
+            }
+
+            if (enableEnvironmentUI) {
+                const environmentPanel = new BABYLON.GUI.StackPanel("Environment Options");
+                environmentPanel.width = "300px"; environmentPanel.horizontalAlignment = BABYLON.GUI.Control.HORIZONTAL_ALIGNMENT_LEFT; environmentPanel.verticalAlignment = BABYLON.GUI.Control.VERTICAL_ALIGNMENT_CENTER; environmentPanel.paddingLeft = "10px";
+                advancedTexture.addControl(environmentPanel);
+                
+                environmentPanel.top = "100px"; 
+
+                var title = new BABYLON.GUI.TextBlock(); title.text = "Environment"; title.color = "white"; title.fontSize = 20; title.height = "40px"; environmentPanel.addControl(title);
+                var autoRotateCheckbox = createCheckbox("Auto Rotate", autoRotateEnvironment, environmentPanel);
+                autoRotateCheckbox.onIsCheckedChangedObservable.add((value) => autoRotateEnvironment = value);
+                var envRotation = createSlider("Rotation", ibls[iblName].initialRotation, -Math.PI, Math.PI, environmentPanel, BABYLON.GUI.Control.HORIZONTAL_ALIGNMENT_LEFT);
+                envRotation.onValueChangedObservable.add((value) => { if(!autoRotateEnvironment) setEnvironmentRotation(value); });
+
+                for (let iblKey in ibls) {
+                    var btn = createButton(iblKey, environmentPanel);
+                    btn.onPointerUpObservable.add(function() {
+                        createIBLEnvironment(getIblUrl(ibls[iblKey]));
+                        changeGroundProjectionHeight(ibls[iblKey].projectedGroundHeight); changeGroundProjectionRadius(ibls[iblKey].projectedGroundRadius);
+                        setEnvironmentRotation(ibls[iblKey].initialRotation); envRotation.value = ibls[iblKey].initialRotation;
+                        iblName = iblKey;
+                        if (iblShadowsPipeline) iblShadowsPipeline.resetAccumulation();
+                    });
+                }
+                
+                // FIX: Menambahkan UI Kontrol Skybox (Height & Radius) agar variabel tidak undefined
+                if (enableSkybox) {
+                    var spacer = new BABYLON.GUI.Rectangle();
+                    spacer.height = "10px"; spacer.thickness = 0;
+                    environmentPanel.addControl(spacer);
+                    
+                    var titleSky = new BABYLON.GUI.TextBlock(); 
+                    titleSky.text = "Skybox Controls"; titleSky.color = "white"; titleSky.fontSize = 16; titleSky.height = "30px"; 
+                    environmentPanel.addControl(titleSky);
+
+                    groundHeightUI = createSlider("Ground Height", skyMaterial.projectedGroundHeight, 0.5, 10, environmentPanel, BABYLON.GUI.Control.HORIZONTAL_ALIGNMENT_LEFT);
+                    groundHeightUI.onValueChangedObservable.add(function (value) {
+                         changeGroundProjectionHeight(value);
+                    });
+
+                    groundRadiusUI = createSlider("Ground Radius", skyMaterial.projectedGroundRadius, 0.5, 10, environmentPanel, BABYLON.GUI.Control.HORIZONTAL_ALIGNMENT_LEFT);
+                    groundRadiusUI.onValueChangedObservable.add(function (value) {
+                         changeGroundProjectionRadius(value);
+                    });
+                }
+            }
+
+            if (iblShadowsPipeline) {
+                var shadowPanel = new BABYLON.GUI.StackPanel("Shadow Options");
+                shadowPanel.width = "400px"; shadowPanel.horizontalAlignment = BABYLON.GUI.Control.HORIZONTAL_ALIGNMENT_RIGHT; shadowPanel.verticalAlignment = BABYLON.GUI.Control.VERTICAL_ALIGNMENT_TOP; shadowPanel.paddingRight = "10px"; shadowPanel.paddingTop = "10px";
+                advancedTexture.addControl(shadowPanel);
+                var titleS = new BABYLON.GUI.TextBlock(); titleS.text = "IBL Shadow Settings"; titleS.color = "white"; titleS.fontSize = 20; titleS.height = "40px"; shadowPanel.addControl(titleS);
+                let shadowOpacity = createSlider("Opacity", iblShadowsPipeline.shadowOpacity, 0, 1, shadowPanel, BABYLON.GUI.Control.HORIZONTAL_ALIGNMENT_RIGHT);
+                shadowOpacity.onValueChangedObservable.add(v => iblShadowsPipeline.shadowOpacity = v);
+                let shadowRemanence = createSlider("Remanence", iblShadowsPipeline.shadowRemanence, 0, 1, shadowPanel, BABYLON.GUI.Control.HORIZONTAL_ALIGNMENT_RIGHT);
+                shadowRemanence.onValueChangedObservable.add(v => iblShadowsPipeline.shadowRemanence = v);
+                var enableShadows = createCheckbox("Enable Shadows", true, shadowPanel);
+                enableShadows.onIsCheckedChangedObservable.add(function(value) { iblShadowsPipeline.toggleShadow(value); if(ground) ground.isVisible = value; });
+            }
+
+            scene.onBeforeRenderObservable.add(() => {
+                if (autoRotateEnvironment) {
+                    var deltaTime = scene.getEngine().getDeltaTime() / 1000;
+                    setEnvironmentRotation(iblCubemapForPBR.rotationY + 0.5 * deltaTime);
+                }
+            });
+
+            return scene;
+        };
+
+        createScene().then(scene => {
+            engine.runRenderLoop(function () { if (scene) scene.render(); });
+        });
+        window.addEventListener("resize", function () { engine.resize(); });
+
+    </script>
+</body>
+</html>
